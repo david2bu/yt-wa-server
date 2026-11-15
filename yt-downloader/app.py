@@ -18,6 +18,7 @@ import queue
 import re
 import shutil
 import socket
+import ssl
 import subprocess
 import sys
 import tarfile
@@ -145,21 +146,82 @@ def read_ytdlp_version():
         return None
 
 
+# ------------------------------------------------------------------ https ---
+# Python does not verify certificates the way browsers do on Windows: it misses
+# roots Windows only fetches on demand, and the roots that antivirus programs
+# (Avast, ESET, Kaspersky...) install to inspect HTTPS. So try, in order: the
+# Windows verifier itself (truststore), the system store, then certifi.
+
+def _ssl_contexts():
+    ctxs = []
+    try:
+        import truststore
+        ctxs.append(truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT))
+    except Exception:
+        pass
+    ctxs.append(ssl.create_default_context())
+    try:
+        import certifi
+        ctxs.append(ssl.create_default_context(cafile=certifi.where()))
+    except Exception:
+        pass
+    return ctxs
+
+
+SSL_CONTEXTS = _ssl_contexts()
+_good_ctx = []
+
+
+def is_cert_error(ex):
+    return "CERTIFICATE_VERIFY_FAILED" in str(ex) or isinstance(
+        getattr(ex, "reason", ex), ssl.SSLCertVerificationError)
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *a, **k):
+        return None
+
+
+def open_url(req, timeout=60, follow_redirects=True):
+    order = _good_ctx + [c for c in SSL_CONTEXTS if c not in _good_ctx]
+    last = None
+    for ctx in order:
+        handlers = [urllib.request.HTTPSHandler(context=ctx)]
+        if not follow_redirects:
+            handlers.append(NoRedirect())
+        try:
+            r = urllib.request.build_opener(*handlers).open(req, timeout=timeout)
+        except urllib.error.HTTPError as e:
+            _good_ctx[:] = [ctx]
+            raise e
+        except Exception as ex:
+            if not is_cert_error(ex):
+                raise
+            last = ex
+            continue
+        _good_ctx[:] = [ctx]
+        return r
+    raise last
+
+
+def friendly_error(ex):
+    if is_cert_error(ex):
+        return ("החיבור המאובטח נחסם (אישור אבטחה לא אומת). בדרך כלל זה אנטי-וירוס שסורק "
+                "חיבורי HTTPS. נסה לכבות זמנית את 'סריקת HTTPS / Web Shield' באנטי-וירוס ולנסות שוב.")
+    return str(ex)
+
+
 def latest_ytdlp():
     """Newest nightly tag, read from GitHub's /releases/latest redirect."""
-    class NoRedirect(urllib.request.HTTPRedirectHandler):
-        def redirect_request(self, *a, **k):
-            return None
-    opener = urllib.request.build_opener(NoRedirect)
     try:
-        opener.open(urllib.request.Request(f"{NIGHTLY}/latest", method="HEAD"), timeout=15)
+        open_url(urllib.request.Request(f"{NIGHTLY}/latest", method="HEAD"), 15,
+                 follow_redirects=False)
     except urllib.error.HTTPError as e:
         m = re.search(r"/tag/([^/?#]+)", e.headers.get("Location") or "")
         if m:
             return m.group(1)
-    with urllib.request.urlopen(
-            "https://api.github.com/repos/yt-dlp/yt-dlp-nightly-builds/releases/latest",
-            timeout=15) as r:
+    with open_url("https://api.github.com/repos/yt-dlp/yt-dlp-nightly-builds/releases/latest",
+                  15) as r:
         return json.load(r)["tag_name"]
 
 
@@ -171,7 +233,7 @@ def fetch(url, label):
     with lock:
         setup_state.update(step=label, percent=0)
     tmp = TOOLS / (".dl-" + uuid.uuid4().hex)
-    with urllib.request.urlopen(url, timeout=60) as r, open(tmp, "wb") as f:
+    with open_url(url, 60) as r, open(tmp, "wb") as f:
         total = int(r.headers.get("Content-Length") or 0)
         got = 0
         while True:
@@ -256,7 +318,7 @@ def ensure_tools():
         save_settings()
     except Exception as ex:
         with lock:
-            setup_state["error"] = f"{setup_state['step']}: {ex}"
+            setup_state["error"] = f"{setup_state['step']}: {friendly_error(ex)}"
     finally:
         with lock:
             setup_state.update(running=False, step="", percent=0)
@@ -302,7 +364,7 @@ def run_update(reason="ידני"):
         print(f"[update/{reason}] {msg}")
     except Exception as ex:
         with lock:
-            update_state["message"] = f"העדכון נכשל: {ex}"
+            update_state["message"] = f"העדכון נכשל: {friendly_error(ex)}"
     finally:
         with lock:
             update_state["running"] = False
@@ -379,6 +441,8 @@ def build_cmd(job):
         cmd += ["--js-runtimes", f"deno:{deno_path()}"]
     if settings.get("cookies_browser"):
         cmd += ["--cookies-from-browser", settings["cookies_browser"]]
+    if settings.get("system_certs"):
+        cmd += ["--compat-options", "no-certifi"]
     return cmd
 
 
@@ -494,6 +558,14 @@ def worker():
             if not ytdlp_path():
                 raise RuntimeError("מנוע ההורדה לא מותקן - לחץ על 'עדכון'")
             code = run_job(job)
+            if code != 0 and not job["cancel"] and not settings.get("system_certs") and \
+                    any("CERTIFICATE_VERIFY_FAILED" in e for e in job["errors"]):
+                # Antivirus HTTPS scanning: use the Windows certificate store from now on.
+                settings["system_certs"] = True
+                save_settings()
+                with lock:
+                    job["status"] = "מתקן חיבור מאובטח ומנסה שוב"
+                code = run_job(job)
             broken = code != 0 and any(BREAKAGE.search(e) for e in job["errors"])
             if broken and not job["cancel"] and not job["retried"] and settings.get("auto_update", True):
                 job["retried"] = True  # YouTube changed something: update, then try once more
@@ -696,6 +768,9 @@ def main():
             assert "מוריד יוטיוב" in r.read().decode("utf-8")
         with urllib.request.urlopen(url + "/api/state") as r:
             json.load(r)
+        if FROZEN:  # the packaged EXE must carry the certificate fallbacks
+            import truststore, certifi  # noqa: F401
+            assert len(SSL_CONTEXTS) == 3, SSL_CONTEXTS
         print("selftest ok", url)
         return
 
