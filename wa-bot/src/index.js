@@ -31,6 +31,11 @@ setInterval(() => {
     for (const id of store.finishedSubmissionsBefore(Date.now() - config.retentionDays * 86400_000)) {
       for (const p of store.deleteSubmission(id)) fs.rmSync(p, { force: true })
     }
+    // videos for editing that nobody took within two weeks
+    for (const u of store.editUploadsBefore(Date.now() - 14 * 86400_000)) {
+      store.deleteEditUpload(u.id)
+      fs.rmSync(u.path, { force: true })
+    }
     removeOrphanMedia()
   } catch (err) {
     logger.error({ err: err.message }, 'housekeeping failed')

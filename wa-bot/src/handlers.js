@@ -57,6 +57,7 @@ async function route(msg) {
   }
   store.saveCustomer(ctx.phone, { chatJid: ctx.jid, name: customer.name ? undefined : msg.pushName || undefined })
 
+  if (customer.edit_client && !ctx.isOwner) return editClientMessage(ctx, msg, content, type, text, customer)
   if (MEDIA_TYPES[type]) return receiveMedia(ctx, msg, content, type)
   if (!text) return
 
@@ -156,6 +157,37 @@ async function receiveMedia(ctx, msg, content, type) {
     height: media.height || null,
     seconds: media.seconds || null,
   })
+}
+
+// An edit client sends a video to be edited: it is kept for the system that edits (it reads it over the API),
+// and the client gets a short confirmation. A text right after it is a note on that video.
+async function editClientMessage(ctx, msg, content, type, text, customer) {
+  const media = content?.[type]
+  const isVideo = type === 'videoMessage' || (type === 'documentMessage' && /^video\//.test(media?.mimetype || ''))
+  if (!isVideo) {
+    if (text && store.addEditNote(ctx.phone, text, 10 * 60_000)) return
+    if (MEDIA_TYPES[type] || text) return reply(ctx.jid, '🎬 כאן שולחים סרטון לעריכה. אפשר לשלוח אותו כקובץ, כדי שישמור על האיכות.')
+    return
+  }
+  const size = Number(media.fileLength || 0)
+  if (size > config.maxFileBytes) {
+    return reply(ctx.jid, `⚠️ הסרטון גדול מדי (${Math.round(size / 1048576)}MB). המקסימום הוא ${config.maxFileBytes / 1048576}MB.`)
+  }
+  const file = newMediaPath(extensionFor(media.mimetype, media.fileName))
+  try {
+    const stream = await downloadMediaMessage(msg, 'stream', {}, { logger: waLogger, reuploadRequest: wa.sock.updateMediaMessage })
+    await pipeline(stream, fs.createWriteStream(file))
+  } catch (err) {
+    fs.rmSync(file, { force: true })
+    logger.error({ err: err.message }, 'edit video download failed')
+    return reply(ctx.jid, '⚠️ לא הצלחתי לקבל את הסרטון. נסו לשלוח אותו שוב.')
+  }
+  const id = store.addEditUpload({
+    phone: ctx.phone, name: customer.name || msg.pushName || '', path: file, mimetype: media.mimetype,
+    filename: media.fileName, caption: (media.caption || '').trim() || null, size: fs.statSync(file).size, seconds: media.seconds || null,
+  })
+  logger.info({ id, phone: ctx.phone }, 'video for editing received')
+  reply(ctx.jid, '✅ הסרטון התקבל, תודה! הוא נכנס לעריכה.')
 }
 
 export function newMediaPath(ext) {

@@ -2,7 +2,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { pipeline } from 'node:stream/promises'
 import { Readable } from 'node:stream'
-import { config } from './config.js'
+import { config, normalizePhone } from './config.js'
 import * as store from './db.js'
 import { kick } from './queue.js'
 import { newMediaPath } from './handlers.js'
@@ -20,6 +20,14 @@ import { checkApiKey } from './settings.js'
  *   DELETE /api/v1/posts/:id         -> cancel what hasn't been sent yet
  *   GET    /api/v1/replies?since=<id> -> what the owner wrote in the groups the API posts to, newest last:
  *                                       [{ id, group: {id, name}, text, postId, at }]  (postId: the post it answers)
+ *
+ *   Edit clients: customers whose videos are kept for editing (they get "received", nothing is posted)
+ *   GET    /api/v1/edit-clients      -> [{ phone, name, active }]
+ *   POST   /api/v1/edit-clients      -> { phone, name } adds one
+ *   DELETE /api/v1/edit-clients/:phone
+ *   GET    /api/v1/uploads?since=<id> -> the videos they sent: [{ id, phone, name, caption, size, seconds, at }]
+ *   GET    /api/v1/uploads/:id/file  -> the video itself
+ *   DELETE /api/v1/uploads/:id       -> taken: the bot deletes its copy
  *
  * Errors are JSON: { "error": "..." } with a 4xx/5xx status.
  */
@@ -75,6 +83,52 @@ export async function handleApi(req, res, url, { send, readJson, parseMultipart,
       postId: r.post_id ?? null,
       at: new Date(r.created_at).toISOString(),
     })))
+  }
+
+  const clientPhone = /^\/api\/v1\/edit-clients\/([^/]+)$/.exec(p)?.[1]
+  const uploadId = /^\/api\/v1\/uploads\/(\d+)(\/file)?$/.exec(p)
+
+  if (req.method === 'GET' && p === '/api/v1/edit-clients') return send(res, 200, store.listEditClients())
+
+  if (req.method === 'POST' && p === '/api/v1/edit-clients') {
+    const body = await readJson(req)
+    const phone = normalizePhone(body.phone)
+    if (!phone) throw new HttpError(400, 'phone is required')
+    store.saveCustomer(phone, { name: body.name ? String(body.name).trim() : undefined, active: true })
+    store.setEditClient(phone, true)
+    return send(res, 201, store.listEditClients().find((c) => c.phone === phone))
+  }
+
+  if (clientPhone && req.method === 'DELETE') {
+    const phone = normalizePhone(decodeURIComponent(clientPhone))
+    if (!store.getCustomer(phone)?.edit_client) throw new HttpError(404, 'not an edit client')
+    store.setEditClient(phone, false)
+    // added only for editing (no posts, no time slots): removed altogether
+    if (!store.listSlots(phone).length && !store.listSubmissions({ phone, limit: 1 }).length) store.deleteCustomer(phone)
+    return send(res, 200, { ok: true })
+  }
+
+  if (req.method === 'GET' && p === '/api/v1/uploads') {
+    const since = Number(url.searchParams.get('since') || 0)
+    return send(res, 200, store.editUploadsSince(Number.isFinite(since) ? since : 0).map((u) => ({
+      id: u.id, phone: u.phone, name: u.name || null, caption: u.caption || null, mimetype: u.mimetype || null,
+      filename: u.filename || null, size: u.size, seconds: u.seconds, at: new Date(u.created_at).toISOString(),
+    })))
+  }
+
+  if (uploadId) {
+    const u = store.getEditUpload(Number(uploadId[1]))
+    if (!u) throw new HttpError(404, 'upload not found')
+    if (req.method === 'GET' && uploadId[2]) {
+      if (!fs.existsSync(u.path)) throw new HttpError(404, 'file is gone')
+      res.writeHead(200, { 'Content-Type': u.mimetype || 'video/mp4', 'Content-Length': fs.statSync(u.path).size })
+      return fs.createReadStream(u.path).pipe(res)
+    }
+    if (req.method === 'DELETE' && !uploadId[2]) {
+      store.deleteEditUpload(u.id)
+      fs.rmSync(u.path, { force: true })
+      return send(res, 200, { ok: true })
+    }
   }
 
   if (postId && req.method === 'GET') {

@@ -126,6 +126,24 @@ CREATE TABLE IF NOT EXISTS group_replies (
 );
 `)
 
+// customers who send videos to be edited (for another system, over the API) instead of posts
+const custCols = db.prepare('PRAGMA table_info(customers)').all().map((c) => c.name)
+if (!custCols.includes('edit_client')) db.exec('ALTER TABLE customers ADD COLUMN edit_client INTEGER NOT NULL DEFAULT 0')
+db.exec(`
+CREATE TABLE IF NOT EXISTS edit_uploads (
+  id         INTEGER PRIMARY KEY AUTOINCREMENT,
+  phone      TEXT NOT NULL,
+  name       TEXT,
+  path       TEXT NOT NULL,
+  mimetype   TEXT,
+  filename   TEXT,
+  caption    TEXT,
+  size       INTEGER,
+  seconds    INTEGER,
+  created_at INTEGER NOT NULL
+);
+`)
+
 const now = () => Date.now()
 const one = (sql, ...p) => db.prepare(sql).get(...p)
 const all = (sql, ...p) => db.prepare(sql).all(...p)
@@ -370,6 +388,29 @@ export const deleteStranger = (phone) => run('DELETE FROM strangers WHERE phone 
 // ---------- media housekeeping ----------
 
 export const isPathInUse = (path) => !!one('SELECT 1 FROM items WHERE path = ? LIMIT 1', path)
+  || !!one('SELECT 1 FROM edit_uploads WHERE path = ? LIMIT 1', path)
+
+// ---------- edit clients and the videos they send ----------
+
+export const setEditClient = (phone, on) => run('UPDATE customers SET edit_client = ? WHERE phone = ?', on ? 1 : 0, phone)
+export const listEditClients = () => all('SELECT phone, name, active, created_at FROM customers WHERE edit_client = 1 ORDER BY name COLLATE NOCASE, phone')
+export function addEditUpload({ phone, name, path, mimetype, filename, caption, size, seconds }) {
+  return Number(run(`INSERT INTO edit_uploads (phone, name, path, mimetype, filename, caption, size, seconds, created_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`, phone, name ?? null, path, mimetype ?? null, filename ?? null, caption ?? null,
+  size ?? null, seconds ?? null, now()).lastInsertRowid)
+}
+export const editUploadsSince = (sinceId, limit = 50) =>
+  all('SELECT * FROM edit_uploads WHERE id > ? ORDER BY id LIMIT ?', sinceId, limit)
+export const getEditUpload = (id) => one('SELECT * FROM edit_uploads WHERE id = ?', id)
+export const deleteEditUpload = (id) => run('DELETE FROM edit_uploads WHERE id = ?', id)
+export const editUploadsBefore = (ts) => all('SELECT * FROM edit_uploads WHERE created_at < ?', ts)
+// a text sent right after a video is a note on it ("זה מהשיעור של אתמול")
+export function addEditNote(phone, text, withinMs) {
+  const u = one('SELECT * FROM edit_uploads WHERE phone = ? AND created_at > ? ORDER BY id DESC LIMIT 1', phone, now() - withinMs)
+  if (!u) return false
+  run('UPDATE edit_uploads SET caption = ? WHERE id = ?', [u.caption, text].filter(Boolean).join('\n'), u.id)
+  return true
+}
 
 // finished posts older than the cutoff (nothing pending) - their media can be cleaned up
 export function finishedSubmissionsBefore(ts) {
