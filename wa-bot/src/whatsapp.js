@@ -34,6 +34,7 @@ class WhatsApp extends EventEmitter {
   reconnectTimer = null
   groupCache = new Map()
   retryCounter = new Map()
+  seen = new Map() // message ids already handled, so a message delivered twice is answered once
 
   get connected() {
     return this.state === 'open' && !!this.sock
@@ -78,8 +79,17 @@ class WhatsApp extends EventEmitter {
     sock.ev.on('creds.update', saveCreds)
     sock.ev.on('connection.update', (u) => this.onConnectionUpdate(sock, u))
     sock.ev.on('messages.upsert', (u) => {
-      if (u.type !== 'notify') return
-      for (const msg of u.messages) this.emit('message', msg)
+      // 'append' carries messages that arrived while the bot was offline or reconnecting: they need an answer too
+      if (u.type !== 'notify' && u.type !== 'append') return
+      for (const msg of u.messages) {
+        const id = msg.key?.id
+        if (!id || this.seen.has(id)) continue
+        const ts = Number(msg.messageTimestamp || 0) * 1000
+        if (u.type === 'append' && (!ts || Date.now() - ts > 24 * 3600_000)) continue // old history, not new mail
+        this.seen.set(id, Date.now())
+        if (this.seen.size > 5000) this.seen.delete(this.seen.keys().next().value)
+        this.emit('message', msg)
+      }
     })
     sock.ev.on('groups.upsert', (groups) => {
       for (const g of groups) {
@@ -229,8 +239,8 @@ class WhatsApp extends EventEmitter {
   }
 
   // Resolves the real phone number of a chat/participant even when WhatsApp gives us a @lid
-  async phoneOf(jid, altJid) {
-    for (const j of [altJid, jid]) {
+  async phoneOf(jid, ...altJids) {
+    for (const j of [...altJids, jid]) {
       if (j && /@s\.whatsapp\.net$/.test(j)) return bareJid(j).split('@')[0]
     }
     if (jid?.endsWith('@lid')) {

@@ -101,6 +101,8 @@ async function groupReply(msg) {
   logger.info({ group: jid, quoted: !!quotedId }, 'owner reply in an API group kept')
 }
 
+const hiddenNotified = new Map() // @lid senders we couldn't identify, so each is reported once a day
+
 // Works out who wrote and whether they're an owner. Returns null for messages we should ignore.
 async function identify(msg) {
   const jid = msg.key.remoteJid
@@ -116,9 +118,17 @@ async function identify(msg) {
     return { jid, phone: myPhone, isOwner: true }
   }
 
-  const phone = await wa.phoneOf(jid, msg.key.remoteJidAlt)
+  let phone = await wa.phoneOf(jid, msg.key.remoteJidAlt, msg.key.senderPn)
+  // WhatsApp sometimes hides the number (@lid) and gives no mapping: find the customer by the chat they wrote from before
+  if (!phone) phone = store.customerByChatJid(jid)?.phone || null
   if (!phone) {
-    logger.warn({ jid }, 'could not resolve phone number for sender, ignoring message')
+    // never ignore silently: answer, and tell the owner who it was
+    logger.warn({ jid, name: msg.pushName }, 'could not resolve phone number for sender')
+    if (Date.now() - (hiddenNotified.get(jid) || 0) > 24 * 3600_000) {
+      hiddenNotified.set(jid, Date.now())
+      reply(jid, 'שלום! לא הצלחתי לזהות את המספר שלך. העברתי את הפנייה למנהל.')
+      notifyOwners(`📩 ${msg.pushName || 'מישהו'} כתב/ה לבוט, אבל וואטסאפ לא מסר את המספר שלו/ה, ולכן ההודעה לא נקלטה.`)
+    }
     return null
   }
   return { jid, phone, isOwner: ownerPhones().includes(phone) || phone === myPhone }
