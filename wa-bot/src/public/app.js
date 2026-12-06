@@ -12,7 +12,7 @@ const STATUS = {
 }
 const CONN = {
   starting: 'מתחיל…', connecting: 'מתחבר…', qr: 'ממתין לסריקת QR', open: 'מחובר',
-  closed: 'מתחבר מחדש…', logged_out: 'נותק מהטלפון', banned: 'חסום זמנית ע״י וואטסאפ',
+  closed: 'מתחבר מחדש…', replaced: 'הבוט פתוח במקום אחר', logged_out: 'נותק מהטלפון', banned: 'חסום זמנית ע״י וואטסאפ',
 }
 
 const $ = (s) => document.querySelector(s)
@@ -531,7 +531,17 @@ async function renderConnection() {
       s.state === 'open' && s.connectedSince && h('p', { class: 'muted small' }, `מחובר מאז ${fmtWhen(s.connectedSince)}`),
       s.qr && [h('p', {}, 'בטלפון של הבוט: וואטסאפ ← מכשירים מקושרים ← קישור מכשיר, וסרקו:'), h('img', { src: s.qr, alt: 'QR' })],
       s.pairingCode && [h('p', {}, 'או הזינו קוד צימוד:'), h('div', { class: 'pair' }, s.pairingCode)],
-      s.state === 'connecting' || s.state === 'closed' ? h('p', { class: 'muted' }, 'הבוט מתחבר מחדש לבד. אין צורך לעשות כלום.') : null),
+      s.state === 'connecting' || s.state === 'closed' ? h('p', { class: 'muted' }, 'הבוט מתחבר מחדש לבד. אין צורך לעשות כלום.') : null,
+      s.state === 'replaced' && h('p', {}, 'אותו חיבור פתוח גם בעותק אחר של הבוט, והם מנתקים זה את זה. צריך לכבות את העותק הנוסף, או ללחוץ למטה "חיבור מחדש עם QR".'),
+      s.lastClose && h('p', { class: 'muted small', dir: 'ltr' }, `last error: ${s.lastClose.code ?? '-'} ${s.lastClose.reason || ''} (${s.failures}x)`),
+      s.state !== 'open' && s.state !== 'qr' && s.failures >= 3 && h('div', {},
+        h('p', {}, 'החיבור נכשל כמה פעמים ברצף. אפשר לחבר את הבוט מחדש: יופיע QR חדש לסריקה.'),
+        h('button', { class: 'btn danger', onclick: async (e) => {
+          if (!confirm('לנתק את החיבור הנוכחי ולהציג QR חדש? אחרי זה צריך לסרוק אותו מהטלפון של הבוט.')) return
+          e.target.disabled = true
+          await api('POST', '/api/whatsapp/reset', {})
+          render()
+        } }, 'חיבור מחדש עם QR'))),
     h('div', { class: 'card' },
       h('div', { class: 'row spread' },
         h('h2', { style: 'margin:0' }, `קבוצות (${state.groups.length})`),

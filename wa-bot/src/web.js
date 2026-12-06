@@ -135,6 +135,8 @@ route('GET', '/api/status', async () => ({
   qr: wa.state === 'qr' && wa.qr ? await QRCode.toDataURL(wa.qr, { margin: 1, width: 300 }) : null,
   pairingCode: wa.pairingCode,
   connectedSince: wa.connected ? wa.openedAt : null,
+  lastClose: wa.connected ? null : wa.lastClose,
+  failures: wa.connected ? 0 : wa.failures,
   stats: store.deliveryStats(),
   unscheduled: store.listSubmissions({ status: 'unscheduled' }).length,
   failed: store.listSubmissions({ status: 'failed' }).length,
@@ -142,6 +144,11 @@ route('GET', '/api/status', async () => ({
   missingStorage: config.missingStorage,
   ownerPhones: ownerPhones(),
 }))
+
+route('POST', '/api/whatsapp/reset', async () => {
+  await wa.resetSession()
+  return { ok: true }
+})
 
 route('PUT', '/api/settings', async (req) => {
   const body = await readJson(req)
