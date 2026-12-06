@@ -394,7 +394,13 @@ async function handle(req, res) {
 
   if (p === '/health') {
     // 200 only when actually connected, so uptime monitors can alert on it
-    return send(res, wa.connected ? 200 : 503, { state: wa.state })
+    // no personal data here: only whether WhatsApp is connected and, if not, the last error code
+    return send(res, wa.connected ? 200 : 503, {
+      state: wa.state,
+      failures: wa.failures,
+      lastClose: wa.lastClose && { code: wa.lastClose.code, reason: wa.lastClose.reason, at: new Date(wa.lastClose.at).toISOString() },
+      uptimeSeconds: Math.round(process.uptime()),
+    })
   }
 
   if (req.method === 'GET' && STATIC[p]) {

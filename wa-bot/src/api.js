@@ -5,6 +5,7 @@ import { Readable } from 'node:stream'
 import { config, normalizePhone } from './config.js'
 import * as store from './db.js'
 import { kick } from './queue.js'
+import { wa } from './whatsapp.js'
 import { newMediaPath } from './handlers.js'
 import { extensionFor } from './parse.js'
 import { checkApiKey } from './settings.js'
@@ -41,6 +42,21 @@ export async function handleApi(req, res, url, { send, readJson, parseMultipart,
 
   const p = url.pathname.replace(/\/+$/, '')
   const postId = /^\/api\/v1\/posts\/(\d+)$/.exec(p)?.[1]
+
+  // connection health, so whoever runs the bot can check it from outside
+  if (req.method === 'GET' && p === '/api/v1/status') {
+    return send(res, 200, {
+      state: wa.state,
+      connected: wa.connected,
+      me: wa.me?.id?.split(':')[0] || null,
+      connectedSince: wa.connected && wa.openedAt ? new Date(wa.openedAt).toISOString() : null,
+      lastClose: wa.lastClose ? { ...wa.lastClose, at: new Date(wa.lastClose.at).toISOString() } : null,
+      failures: wa.failures,
+      uptimeSeconds: Math.round(process.uptime()),
+      version: process.env.GIT_SHA || null,
+      deliveries: store.deliveryStats(),
+    })
+  }
 
   if (req.method === 'GET' && p === '/api/v1/groups') {
     return send(res, 200, store.listGroups().map((g) => ({ id: g.jid, name: g.subject })))
