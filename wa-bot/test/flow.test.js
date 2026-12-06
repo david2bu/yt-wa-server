@@ -28,7 +28,7 @@ wa.sock = {}
 wa.me = { id: '972599999999:3@s.whatsapp.net' }
 wa.send = async (jid, content) => sent.push({ jid, content })
 wa.refreshGroups = async () => store.listGroups()
-wa.phoneOf = async (jid) => jid.split('@')[0]
+wa.phoneOf = async (jid, ...alt) => [...alt, jid].find((j) => j?.endsWith('@s.whatsapp.net'))?.split('@')[0] ?? null
 
 store.syncGroups([{ id: 'b@g.us', subject: 'Beta' }, { id: 'a@g.us', subject: 'Alpha' }])
 startQueue()
@@ -176,4 +176,36 @@ test('customer that is deactivated is treated as unknown', async () => {
   await textFrom('972522222222', 'still here?')
   finalizeSubmissions()
   assert.equal((await api('GET', '/api/submissions?phone=972522222222')).data.length, subsBefore)
+})
+
+test('messages that arrived while the bot was offline are answered, once', async () => {
+  const before = textsTo('972523333333').length
+  const msg = { key: { remoteJid: '972523333333@s.whatsapp.net', id: 'offline1' }, messageTimestamp: Math.floor(Date.now() / 1000) - 60, pushName: 'Offline', message: { conversation: 'hello?' } }
+  const got = []
+  const listener = (m) => got.push(m)
+  wa.on('message', listener)
+  const ev = new (await import('node:events')).EventEmitter()
+  // replay the upsert handler the way Baileys delivers offline messages
+  const handler = (u) => {
+    if (u.type !== 'notify' && u.type !== 'append') return
+    for (const m of u.messages) { if (!wa.seen.has(m.key.id)) { wa.seen.set(m.key.id, 1); wa.emit('message', m) } }
+  }
+  ev.on('upsert', handler)
+  ev.emit('upsert', { type: 'append', messages: [msg] })
+  ev.emit('upsert', { type: 'notify', messages: [msg] })
+  wa.off('message', listener)
+  assert.equal(got.length, 1)
+  await handleMessage(msg)
+  await waitFor(() => textsTo('972523333333').length > before)
+})
+
+test('a sender whose number WhatsApp hides is matched by their chat, or answered', async () => {
+  store.saveCustomer(CUSTOMER, { chatJid: '111222333@lid' })
+  await handleMessage({ key: { remoteJid: '111222333@lid', id: 'lid1' }, message: { conversation: 'from lid' } })
+  const open = (await api('GET', `/api/submissions?phone=${CUSTOMER}&status=collecting`)).data
+  assert.ok(open.some((s) => s.items.some((i) => i.caption === 'from lid')))
+
+  await handleMessage({ key: { remoteJid: '999888777@lid', id: 'lid2' }, pushName: 'Hidden', message: { conversation: 'hi' } })
+  await waitFor(() => sent.some((s) => s.jid === '999888777@lid' && /לזהות/.test(s.content.text)))
+  await waitFor(() => textsTo('972500000001').some((t) => t.includes('Hidden')))
 })

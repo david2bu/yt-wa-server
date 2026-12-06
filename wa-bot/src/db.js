@@ -164,6 +164,7 @@ export function tx(fn) {
 // ---------- customers ----------
 
 export const getCustomer = (phone) => one('SELECT * FROM customers WHERE phone = ?', phone)
+export const customerByChatJid = (jid) => one('SELECT * FROM customers WHERE chat_jid = ? AND active = 1 ORDER BY created_at DESC LIMIT 1', jid)
 
 export function saveCustomer(phone, { name, active, notes, chatJid } = {}) {
   run(`
