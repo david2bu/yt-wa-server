@@ -32,6 +32,8 @@ class WhatsApp extends EventEmitter {
   disconnectedSince = Date.now()
   openedAt = null
   reconnectTimer = null
+  lastClose = null // { code, reason, at } of the last drop, shown on the website
+  failures = 0 // drops in a row without a successful connection
   groupCache = new Map()
   retryCounter = new Map()
   seen = new Map() // message ids already handled, so a message delivered twice is answered once
@@ -139,6 +141,8 @@ class WhatsApp extends EventEmitter {
       this.qr = null
       this.pairingCode = null
       this.attempt = 0
+      this.failures = 0
+      this.lastClose = null
       this.openedAt = Date.now()
       this.me = sock.user
       logger.info({ me: sock.user?.id }, 'WhatsApp connected')
@@ -151,6 +155,8 @@ class WhatsApp extends EventEmitter {
       const reason = lastDisconnect?.error?.message
       if (this.state === 'open') this.disconnectedSince = Date.now()
       this.state = 'closed'
+      this.lastClose = { code: code ?? null, reason: reason || null, at: Date.now() }
+      this.failures++
       this.emit('close')
 
       if (code === DisconnectReason.loggedOut) {
@@ -168,6 +174,7 @@ class WhatsApp extends EventEmitter {
       }
       if (code === DisconnectReason.connectionReplaced) {
         logger.error('session opened somewhere else (another copy of the bot running?) - waiting 2 minutes')
+        this.state = 'replaced'
         this.scheduleReconnect(2 * 60_000)
         return
       }
@@ -192,6 +199,26 @@ class WhatsApp extends EventEmitter {
         this.scheduleReconnect(Math.min(1000 * 2 ** ++this.attempt, 60_000))
       })
     }, ms)
+  }
+
+  // From the website: forget the WhatsApp login and show a fresh QR. Fixes a session that can't connect anymore.
+  async resetSession() {
+    clearTimeout(this.reconnectTimer)
+    try {
+      await this.sock?.logout()
+    } catch {
+      // the session may already be dead
+    }
+    this.teardown()
+    fs.rmSync(config.authDir, { recursive: true, force: true })
+    this.qr = null
+    this.pairingCode = null
+    this.attempt = 0
+    this.failures = 0
+    this.lastClose = null
+    this.state = 'starting'
+    this.disconnectedSince = Date.now()
+    await this.start()
   }
 
   teardown() {
